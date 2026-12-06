@@ -13,7 +13,10 @@
 /* winsock2.h declares select() and fd_set; there is no <sys/select.h> here */
 #include <winsock2.h>
 #include <ws2tcpip.h>
-#define close closesocket
+typedef SOCKET radio_socket_t;
+#define RADIO_INVALID_SOCKET INVALID_SOCKET
+#define radio_close_socket closesocket
+#define radio_shutdown_socket(s) shutdown((s), SD_BOTH)
 #define strcasecmp _stricmp
 #define strncasecmp _strnicmp
 #else
@@ -22,6 +25,11 @@
 #include <netdb.h>
 #include <arpa/inet.h>
 #include <strings.h>
+#include <fcntl.h>
+typedef int radio_socket_t;
+#define RADIO_INVALID_SOCKET (-1)
+#define radio_close_socket close
+#define radio_shutdown_socket(s) shutdown((s), SHUT_RDWR)
 #endif
 
 #include "libretro.h"
@@ -181,6 +189,7 @@ static retro_audio_sample_batch_t audio_batch_cb;
 static retro_environment_t environ_cb;
 static retro_input_poll_t input_poll_cb;
 static retro_input_state_t input_state_cb;
+static retro_log_printf_t log_cb = NULL;
 
 static radio_station_t stations[MAX_STATIONS];
 static int num_stations = 0;
@@ -193,7 +202,7 @@ static const int frame_buf_height = 360;
 
 static volatile enum core_status_t core_status = STATUS_IDLE;
 static float current_volume = 0.8f;
-static int visualizer_mode = 0; 
+static int visualizer_mode = 0;
 static uint32_t time_counter = 0;
 
 static playback_mode_t playback_mode = PLAYBACK_RADIO;
@@ -201,12 +210,13 @@ static char file_path[1024] = "";
 static char file_display_name[256] = "";
 static uint64_t file_total_bytes = 0;
 static uint64_t file_bytes_read = 0;
+static volatile bool file_eof_reached = false;
 static uint32_t wav_sample_rate = 44100;
-static uint8_t wav_channels = 2;
-static uint8_t wav_bits = 16;
+static uint16_t wav_channels = 2;
+static uint16_t wav_bits = 16;
 static uint16_t wav_audio_format = 1;
 static uint16_t wav_block_align = 4;
-static volatile bool file_seek_requested = false;
+static bool file_seek_requested = false;
 static uint64_t file_seek_target_bytes = 0;
 static uint32_t mp3_bitrate_bps = 128000;
 static uint32_t mp3_sample_rate = 44100;
@@ -220,13 +230,16 @@ static struct mad_stream mad_stream_state;
 static struct mad_frame mad_frame_state;
 static struct mad_synth mad_synth_state;
 static bool mad_initialized = false;
+static size_t mad_buf_len = 0;
 
 static uint8_t mad_input_buf[MAD_INPUT_BUF_SIZE + MAD_BUFFER_GUARD];
 
 static pthread_t conn_thread;
+static pthread_mutex_t sock_mutex;
+static bool sock_mutex_initialized = false;
 static volatile bool cancel_thread = false;
 static volatile bool thread_active = false;
-static volatile int sockfd = -1;
+static radio_socket_t active_sock = RADIO_INVALID_SOCKET;
 static char target_url[512] = "";
 
 static float vis_history[VIS_SIZE];
@@ -245,6 +258,7 @@ static float bar_weight[NUM_SPECTRUM_BARS];
 static int last_option_station_idx = -1;
 static int last_option_visualizer_mode = -1;
 static float last_option_volume = -1.0f;
+static int last_option_ui_autohide = -1;
 
 static uint32_t idle_frames = 0;
 static uint32_t autohide_limit_frames = 0;
@@ -255,6 +269,8 @@ static bool last_input_state[16] = {false};
 static double resample_phase = 0.0;
 static float vu_meter_l = 0.0f;
 static float vu_meter_r = 0.0f;
+static float current_freq_pos = 98.0f;
+static float pharmacy_border_phase = 0.0f;
 
 enum ui_theme_idx {
    THEME_CLASSIC_BLUE = 0,
@@ -354,12 +370,162 @@ static float cross_anim_pos = 0.0f;
 /* Forward declarations */
 static void stop_current_thread(void);
 static void play_current_station(void);
-static void check_variables(void);
+static void check_variables(bool initial);
+static void free_stations(void);
+
+static void portable_sleep_ms(unsigned ms) {
+#ifdef _WIN32
+   Sleep(ms);
+#else
+   usleep(ms * 1000u);
+#endif
+}
+
+static void socket_set_nonblocking(radio_socket_t s, bool nonblocking) {
+#ifdef _WIN32
+   u_long mode = nonblocking ? 1 : 0;
+   ioctlsocket(s, FIONBIO, &mode);
+#else
+   int flags = fcntl(s, F_GETFL, 0);
+   if (flags >= 0) {
+      if (nonblocking)
+         fcntl(s, F_SETFL, flags | O_NONBLOCK);
+      else
+         fcntl(s, F_SETFL, flags & ~O_NONBLOCK);
+   }
+#endif
+}
+
+static bool socket_is_timeout_or_intr(void) {
+#ifdef _WIN32
+   int err = WSAGetLastError();
+   return err == WSAETIMEDOUT || err == WSAEWOULDBLOCK || err == WSAEINTR;
+#else
+   return errno == EAGAIN || errno == EWOULDBLOCK || errno == EINTR;
+#endif
+}
+
+static bool socket_is_in_progress(void) {
+#ifdef _WIN32
+   int err = WSAGetLastError();
+   return err == WSAEWOULDBLOCK || err == WSAEINPROGRESS;
+#else
+   return errno == EINPROGRESS || errno == EWOULDBLOCK;
+#endif
+}
+
+static void socket_set_timeouts(radio_socket_t s, unsigned timeout_ms) {
+#ifdef _WIN32
+   DWORD tv = (DWORD)timeout_ms;
+   setsockopt(s, SOL_SOCKET, SO_RCVTIMEO, (const char *)&tv, sizeof(tv));
+   setsockopt(s, SOL_SOCKET, SO_SNDTIMEO, (const char *)&tv, sizeof(tv));
+#else
+   struct timeval tv;
+   tv.tv_sec = (long)(timeout_ms / 1000u);
+   tv.tv_usec = (long)((timeout_ms % 1000u) * 1000u);
+   setsockopt(s, SOL_SOCKET, SO_RCVTIMEO, (const void *)&tv, sizeof(tv));
+   setsockopt(s, SOL_SOCKET, SO_SNDTIMEO, (const void *)&tv, sizeof(tv));
+#endif
+#ifdef SO_NOSIGPIPE
+   int nosig = 1;
+   setsockopt(s, SOL_SOCKET, SO_NOSIGPIPE, (const void *)&nosig, sizeof(nosig));
+#endif
+}
+
+static bool socket_send_all(radio_socket_t s, const char *buf, size_t len) {
+   size_t sent = 0;
+   int flags = 0;
+#ifdef MSG_NOSIGNAL
+   flags = MSG_NOSIGNAL;
+#endif
+   while (sent < len) {
+      int n = (int)send(s, buf + sent, len - sent, flags);
+      if (n <= 0) {
+         if (n < 0 && socket_is_timeout_or_intr())
+            continue;
+         return false;
+      }
+      sent += (size_t)n;
+   }
+   return true;
+}
+
+static radio_socket_t connect_with_timeout(const char *host, int port, unsigned timeout_ms, bool check_cancel) {
+   struct addrinfo hints, *res = NULL;
+   memset(&hints, 0, sizeof(hints));
+   hints.ai_family = AF_UNSPEC;
+   hints.ai_socktype = SOCK_STREAM;
+
+   char port_str[16];
+   snprintf(port_str, sizeof(port_str), "%d", port);
+
+   if (getaddrinfo(host, port_str, &hints, &res) != 0 || !res) {
+      return RADIO_INVALID_SOCKET;
+   }
+
+   radio_socket_t connected_sock = RADIO_INVALID_SOCKET;
+   for (struct addrinfo *rp = res; rp != NULL; rp = rp->ai_next) {
+      if (check_cancel && cancel_thread) break;
+
+      radio_socket_t s = socket(rp->ai_family, rp->ai_socktype, rp->ai_protocol);
+      if (s == RADIO_INVALID_SOCKET) continue;
+
+      socket_set_nonblocking(s, true);
+      int rc = connect(s, rp->ai_addr, (int)rp->ai_addrlen);
+      bool ok = false;
+
+      if (rc == 0) {
+         ok = true;
+      } else if (socket_is_in_progress()) {
+         unsigned elapsed = 0;
+         while (elapsed < timeout_ms) {
+            if (check_cancel && cancel_thread) break;
+            fd_set wfds;
+            FD_ZERO(&wfds);
+            FD_SET(s, &wfds);
+            struct timeval tv;
+            unsigned slice = (timeout_ms - elapsed) < 100u ? (timeout_ms - elapsed) : 100u;
+            tv.tv_sec = (long)(slice / 1000u);
+            tv.tv_usec = (long)((slice % 1000u) * 1000u);
+
+#ifdef _WIN32
+            int sel = select(0, NULL, &wfds, NULL, &tv);
+#else
+            int sel = select(s + 1, NULL, &wfds, NULL, &tv);
+#endif
+            if (sel > 0) {
+               int so_err = 0;
+               socklen_t len = sizeof(so_err);
+               if (getsockopt(s, SOL_SOCKET, SO_ERROR, (char *)&so_err, &len) == 0 && so_err == 0) {
+                  ok = true;
+               }
+               break;
+            } else if (sel < 0) {
+               if (socket_is_timeout_or_intr()) continue;
+               break;
+            }
+            elapsed += slice;
+         }
+      }
+
+      if (ok && !(check_cancel && cancel_thread)) {
+         socket_set_nonblocking(s, false);
+         socket_set_timeouts(s, timeout_ms);
+         connected_sock = s;
+         break;
+      }
+
+      radio_close_socket(s);
+   }
+
+   freeaddrinfo(res);
+   return connected_sock;
+}
 
 /* Ring buffer implementation */
 static void ring_buffer_init(ring_buffer_t *r, size_t size) {
    r->data = (uint8_t *)malloc(size);
-   r->size = size;
+   r->size = r->data ? size : 0;
    r->write_ptr = 0;
    r->read_ptr = 0;
    pthread_mutex_init(&r->mutex, NULL);
@@ -370,6 +536,7 @@ static void ring_buffer_free(ring_buffer_t *r) {
       free(r->data);
       r->data = NULL;
    }
+   r->size = 0;
    pthread_mutex_destroy(&r->mutex);
 }
 
@@ -379,6 +546,7 @@ static void ring_buffer_clear(ring_buffer_t *r) {
 }
 
 static size_t ring_buffer_write_space(ring_buffer_t *r) {
+   if (!r->data || r->size == 0) return 0;
    size_t rp = r->read_ptr;
    size_t wp = r->write_ptr;
    if (wp >= rp) {
@@ -389,6 +557,7 @@ static size_t ring_buffer_write_space(ring_buffer_t *r) {
 }
 
 static size_t ring_buffer_read_avail(ring_buffer_t *r) {
+   if (!r->data || r->size == 0) return 0;
    size_t rp = r->read_ptr;
    size_t wp = r->write_ptr;
    if (wp >= rp) {
@@ -399,6 +568,7 @@ static size_t ring_buffer_read_avail(ring_buffer_t *r) {
 }
 
 static void ring_buffer_write(ring_buffer_t *r, const uint8_t *src, size_t len) {
+   if (!r->data || r->size == 0 || len == 0) return;
    size_t wp = r->write_ptr;
    size_t space_to_end = r->size - wp;
    if (len <= space_to_end) {
@@ -412,6 +582,7 @@ static void ring_buffer_write(ring_buffer_t *r, const uint8_t *src, size_t len) 
 }
 
 static void ring_buffer_read(ring_buffer_t *r, uint8_t *dest, size_t len) {
+   if (!r->data || r->size == 0 || len == 0) return;
    size_t rp = r->read_ptr;
    size_t data_to_end = r->size - rp;
    if (len <= data_to_end) {
@@ -426,8 +597,8 @@ static void ring_buffer_read(ring_buffer_t *r, uint8_t *dest, size_t len) {
 
 /* Circular PCM FIFO (stores stereo interleaved int16 samples) */
 static void pcm_fifo_init(pcm_fifo_t *q, size_t size_in_frames) {
-   q->size = size_in_frames;
-   q->buffer = (int16_t *)malloc(q->size * 2 * sizeof(int16_t));
+   q->buffer = (int16_t *)malloc(size_in_frames * 2 * sizeof(int16_t));
+   q->size = q->buffer ? size_in_frames : 0;
    q->write_ptr = 0;
    q->read_ptr = 0;
    q->count = 0;
@@ -438,6 +609,7 @@ static void pcm_fifo_free(pcm_fifo_t *q) {
       free(q->buffer);
       q->buffer = NULL;
    }
+   q->size = 0;
    q->count = 0;
 }
 
@@ -509,41 +681,55 @@ static void mad_reset_decoder(void) {
       mad_stream_finish(&mad_stream_state);
       mad_initialized = false;
    }
+   mad_buf_len = 0;
    pcm_fifo_clear(&pcm_queue);
    resample_phase = 0.0;
 }
 
 /* URL and Header parsing */
-static void parse_url(const char *url, char *host, int *port, char *path) {
+static void parse_url(const char *url, char *host, size_t host_size, int *port, char *path, size_t path_size) {
    *port = 80;
-   strcpy(path, "/");
+   if (host_size > 0) host[0] = '\0';
+   if (path_size > 0) snprintf(path, path_size, "/");
 
    const char *p = url;
-   if (strncmp(p, "http://", 7) == 0) {
+   if (strncasecmp(p, "http://", 7) == 0) {
       p += 7;
-   } else if (strncmp(p, "https://", 8) == 0) {
+   } else if (strncasecmp(p, "https://", 8) == 0) {
       p += 8;
    }
 
    const char *slash = strchr(p, '/');
    char host_port[256];
-   if (slash) {
-      size_t host_len = slash - p;
-      if (host_len > 255) host_len = 255;
-      strncpy(host_port, p, host_len);
-      host_port[host_len] = '\0';
-      strcpy(path, slash);
-   } else {
-      strncpy(host_port, p, 255);
-      host_port[255] = '\0';
+   size_t host_len = slash ? (size_t)(slash - p) : strlen(p);
+   if (host_len >= sizeof(host_port)) host_len = sizeof(host_port) - 1;
+   memcpy(host_port, p, host_len);
+   host_port[host_len] = '\0';
+
+   if (slash && path_size > 0) {
+      snprintf(path, path_size, "%s", slash);
+   }
+
+   if (host_port[0] == '[') {
+      char *bracket = strchr(host_port, ']');
+      if (bracket) {
+         *bracket = '\0';
+         if (bracket[1] == ':') {
+            int parsed_port = atoi(bracket + 2);
+            if (parsed_port > 0 && parsed_port <= 65535) *port = parsed_port;
+         }
+         if (host_size > 0) snprintf(host, host_size, "%s", host_port + 1);
+         return;
+      }
    }
 
    char *colon = strchr(host_port, ':');
    if (colon) {
       *colon = '\0';
-      *port = atoi(colon + 1);
+      int parsed_port = atoi(colon + 1);
+      if (parsed_port > 0 && parsed_port <= 65535) *port = parsed_port;
    }
-   strcpy(host, host_port);
+   if (host_size > 0) snprintf(host, host_size, "%s", host_port);
 }
 
 static const char *find_header_case_insensitive(const char *headers, const char *name) {
@@ -560,97 +746,92 @@ static const char *find_header_case_insensitive(const char *headers, const char 
    return NULL;
 }
 
+static void close_active_socket(void) {
+   radio_socket_t s_to_close = RADIO_INVALID_SOCKET;
+   pthread_mutex_lock(&sock_mutex);
+   s_to_close = active_sock;
+   active_sock = RADIO_INVALID_SOCKET;
+   pthread_mutex_unlock(&sock_mutex);
+   if (s_to_close != RADIO_INVALID_SOCKET) {
+      radio_close_socket(s_to_close);
+   }
+}
+
 /* Network streaming worker thread */
 static void *connection_thread_func(void *arg) {
+   (void)arg;
    char current_url[512];
-   strncpy(current_url, target_url, sizeof(current_url) - 1);
-   current_url[sizeof(current_url) - 1] = '\0';
+   snprintf(current_url, sizeof(current_url), "%s", target_url);
 
    int redirect_count = 0;
    bool connected = false;
+   radio_socket_t s = RADIO_INVALID_SOCKET;
 
    while (redirect_count < 5 && !cancel_thread) {
       char host[256];
       int port = 80;
-      char path[256];
-      parse_url(current_url, host, &port, path);
+      char path[512];
+      parse_url(current_url, host, sizeof(host), &port, path, sizeof(path));
+      if (host[0] == '\0') break;
 
-      struct addrinfo hints, *res = NULL;
-      memset(&hints, 0, sizeof(hints));
-      hints.ai_family = AF_INET;
-      hints.ai_socktype = SOCK_STREAM;
-
-      char port_str[16];
-      snprintf(port_str, sizeof(port_str), "%d", port);
-
-      if (getaddrinfo(host, port_str, &hints, &res) != 0) {
+      s = connect_with_timeout(host, port, 4000, true);
+      if (s == RADIO_INVALID_SOCKET) {
          break;
       }
 
-      int s = socket(res->ai_family, res->ai_socktype, res->ai_protocol);
-      if (s < 0) {
-         freeaddrinfo(res);
-         break;
-      }
-      sockfd = s;
-
-#ifdef _WIN32
-      DWORD timeout_ms = 4000;
-      setsockopt(sockfd, SOL_SOCKET, SO_RCVTIMEO, (const char*)&timeout_ms, sizeof(timeout_ms));
-      setsockopt(sockfd, SOL_SOCKET, SO_SNDTIMEO, (const char*)&timeout_ms, sizeof(timeout_ms));
-#else
-      struct timeval timeout;
-      timeout.tv_sec = 4;
-      timeout.tv_usec = 0;
-      setsockopt(sockfd, SOL_SOCKET, SO_RCVTIMEO, (const void*)&timeout, sizeof(timeout));
-      setsockopt(sockfd, SOL_SOCKET, SO_SNDTIMEO, (const void*)&timeout, sizeof(timeout));
-#endif
-
-      if (connect(sockfd, res->ai_addr, res->ai_addrlen) < 0) {
-         close(sockfd);
-         sockfd = -1;
-         freeaddrinfo(res);
-         break;
-      }
-
-      freeaddrinfo(res);
-
+      pthread_mutex_lock(&sock_mutex);
       if (cancel_thread) {
-         close(sockfd);
-         sockfd = -1;
+         pthread_mutex_unlock(&sock_mutex);
+         radio_close_socket(s);
+         s = RADIO_INVALID_SOCKET;
          break;
       }
+      active_sock = s;
+      pthread_mutex_unlock(&sock_mutex);
 
-      char req[1024];
-      snprintf(req, sizeof(req),
-               "GET %s HTTP/1.0\r\n"
-               "Host: %s\r\n"
-               "User-Agent: RetroArch-Radio/1.1\r\n"
-               "Accept: */*\r\n"
-               "Icy-MetaData: 0\r\n"
-               "Connection: close\r\n\r\n",
-               path, host);
+      char host_hdr[280];
+      if (port != 80)
+         snprintf(host_hdr, sizeof(host_hdr), "%s:%d", host, port);
+      else
+         snprintf(host_hdr, sizeof(host_hdr), "%s", host);
 
-      send(sockfd, req, strlen(req), 0);
+      char req[1280];
+      int req_len = snprintf(req, sizeof(req),
+                             "GET %s HTTP/1.0\r\n"
+                             "Host: %s\r\n"
+                             "User-Agent: RetroArch-Radio/1.1\r\n"
+                             "Accept: */*\r\n"
+                             "Icy-MetaData: 0\r\n"
+                             "Connection: close\r\n\r\n",
+                             path, host_hdr);
+      if (req_len <= 0 || (size_t)req_len >= sizeof(req) ||
+          !socket_send_all(s, req, (size_t)req_len)) {
+         close_active_socket();
+         s = RADIO_INVALID_SOCKET;
+         break;
+      }
 
       char header_buf[4096];
       int header_len = 0;
       char c;
       bool found_end = false;
       while (header_len < (int)sizeof(header_buf) - 1 && !cancel_thread) {
-         int r = recv(sockfd, &c, 1, 0);
-         if (r <= 0) break;
+         int r = (int)recv(s, &c, 1, 0);
+         if (r <= 0) {
+            if (r < 0 && socket_is_timeout_or_intr() && !cancel_thread) continue;
+            break;
+         }
          header_buf[header_len++] = c;
          header_buf[header_len] = '\0';
-         if (header_len >= 4 && strcmp(header_buf + header_len - 4, "\r\n\r\n") == 0) {
+         if (header_len >= 4 && memcmp(header_buf + header_len - 4, "\r\n\r\n", 4) == 0) {
             found_end = true;
             break;
          }
       }
 
       if (cancel_thread || !found_end) {
-         close(sockfd);
-         sockfd = -1;
+         close_active_socket();
+         s = RADIO_INVALID_SOCKET;
          break;
       }
 
@@ -663,39 +844,44 @@ static void *connection_thread_func(void *arg) {
 
       if (status_code == 301 || status_code == 302 || status_code == 307 || status_code == 308) {
          const char *loc = find_header_case_insensitive(header_buf, "Location:");
+         char next_url[512] = "";
          if (loc) {
             loc += 9;
             while (*loc == ' ' || *loc == '\t') loc++;
             const char *end = strchr(loc, '\r');
             if (!end) end = strchr(loc, '\n');
-            if (end) {
-               size_t len = end - loc;
-               if (len < sizeof(current_url)) {
-                  strncpy(current_url, loc, len);
-                  current_url[len] = '\0';
+            if (end && end > loc) {
+               size_t len = (size_t)(end - loc);
+               if (loc[0] == '/') {
+                  snprintf(next_url, sizeof(next_url), "http://%s%.*s", host_hdr, (int)len, loc);
+               } else if (len < sizeof(next_url)) {
+                  memcpy(next_url, loc, len);
+                  next_url[len] = '\0';
                }
             }
          }
-         close(sockfd);
-         sockfd = -1;
+         close_active_socket();
+         s = RADIO_INVALID_SOCKET;
+         if (next_url[0] == '\0' || strcmp(next_url, current_url) == 0) {
+            break;
+         }
+         snprintf(current_url, sizeof(current_url), "%s", next_url);
          redirect_count++;
          continue;
       } else if (status_code == 200) {
          connected = true;
          break;
       } else {
-         close(sockfd);
-         sockfd = -1;
+         close_active_socket();
+         s = RADIO_INVALID_SOCKET;
          break;
       }
    }
 
    if (!connected || cancel_thread) {
-      if (sockfd >= 0) {
-         close(sockfd);
-         sockfd = -1;
-      }
+      close_active_socket();
       if (!cancel_thread) {
+         if (log_cb) log_cb(RETRO_LOG_WARN, "[Radio] Failed to connect to %s\n", current_url);
          core_status = STATUS_ERROR;
       }
       return NULL;
@@ -709,15 +895,15 @@ static void *connection_thread_func(void *arg) {
       size_t space = ring_buffer_write_space(&rb);
       pthread_mutex_unlock(&rb.mutex);
 
-      if (space < 4096) {
-         usleep(8000); 
+      if (space < sizeof(temp_buf)) {
+         portable_sleep_ms(8);
          continue;
       }
 
-      int r = recv(sockfd, (char *)temp_buf, sizeof(temp_buf), 0);
+      int r = (int)recv(s, (char *)temp_buf, sizeof(temp_buf), 0);
       if (cancel_thread) break;
       if (r < 0) {
-         if (errno == EAGAIN || errno == EWOULDBLOCK) {
+         if (socket_is_timeout_or_intr()) {
             continue;
          }
          break;
@@ -726,14 +912,11 @@ static void *connection_thread_func(void *arg) {
       }
 
       pthread_mutex_lock(&rb.mutex);
-      ring_buffer_write(&rb, temp_buf, r);
+      ring_buffer_write(&rb, temp_buf, (size_t)r);
       pthread_mutex_unlock(&rb.mutex);
    }
 
-   if (sockfd >= 0) {
-      close(sockfd);
-      sockfd = -1;
-   }
+   close_active_socket();
 
    if (!cancel_thread) {
       core_status = STATUS_ERROR;
@@ -747,142 +930,173 @@ static bool parse_wav_header(FILE *f) {
    uint8_t riff[12];
    if (fread(riff, 1, 12, f) != 12) return false;
    if (memcmp(riff, "RIFF", 4) != 0 || memcmp(riff + 8, "WAVE", 4) != 0) return false;
-   
+
    bool fmt_found = false;
    bool data_found = false;
-   
+
    while (!data_found) {
       uint8_t chunk_header[8];
       if (fread(chunk_header, 1, 8, f) != 8) break;
-      uint32_t chunk_size = chunk_header[4] | (chunk_header[5] << 8) | 
-                            (chunk_header[6] << 16) | (chunk_header[7] << 24);
-      
+      uint32_t chunk_size = (uint32_t)chunk_header[4] |
+                            ((uint32_t)chunk_header[5] << 8) |
+                            ((uint32_t)chunk_header[6] << 16) |
+                            ((uint32_t)chunk_header[7] << 24);
+
       if (memcmp(chunk_header, "fmt ", 4) == 0) {
+         if (chunk_size < 16) return false;
          uint8_t fmt_data[40];
          size_t read_len = (chunk_size < sizeof(fmt_data)) ? chunk_size : sizeof(fmt_data);
          if (fread(fmt_data, 1, read_len, f) != read_len) return false;
-         
-         wav_audio_format = fmt_data[0] | (fmt_data[1] << 8);
-         wav_channels = fmt_data[2] | (fmt_data[3] << 8);
-         wav_sample_rate = fmt_data[4] | (fmt_data[5] << 8) | 
-                           (fmt_data[6] << 16) | (fmt_data[7] << 24);
-         wav_block_align = fmt_data[12] | (fmt_data[13] << 8);
-         wav_bits = fmt_data[14] | (fmt_data[15] << 8);
+
+         wav_audio_format = (uint16_t)(fmt_data[0] | (fmt_data[1] << 8));
+         wav_channels = (uint16_t)(fmt_data[2] | (fmt_data[3] << 8));
+         wav_sample_rate = (uint32_t)fmt_data[4] |
+                           ((uint32_t)fmt_data[5] << 8) |
+                           ((uint32_t)fmt_data[6] << 16) |
+                           ((uint32_t)fmt_data[7] << 24);
+         wav_block_align = (uint16_t)(fmt_data[12] | (fmt_data[13] << 8));
+         wav_bits = (uint16_t)(fmt_data[14] | (fmt_data[15] << 8));
 
          if (wav_audio_format == 0xFFFE && read_len >= 26) {
-            uint16_t sub_format = fmt_data[24] | (fmt_data[25] << 8);
-            wav_audio_format = sub_format;
+            wav_audio_format = (uint16_t)(fmt_data[24] | (fmt_data[25] << 8));
          }
 
          if (wav_audio_format != 1 && wav_audio_format != 3) {
             return false;
          }
-         if (wav_channels == 0 || wav_sample_rate == 0) {
+         if (wav_channels == 0 || wav_channels > 8 || wav_sample_rate == 0) {
+            return false;
+         }
+         if (wav_audio_format == 3 && wav_bits != 32) {
+            return false;
+         }
+         if (wav_audio_format == 1 &&
+             wav_bits != 8 && wav_bits != 16 && wav_bits != 24 && wav_bits != 32) {
             return false;
          }
 
-         if (chunk_size > read_len) {
-            fseek(f, (chunk_size - read_len + 1) & ~1, SEEK_CUR);
+         size_t padded_size = (chunk_size + 1u) & ~1u;
+         if (padded_size > read_len) {
+            if (fseek(f, (long)(padded_size - read_len), SEEK_CUR) != 0) return false;
          }
          fmt_found = true;
       } else if (memcmp(chunk_header, "data", 4) == 0) {
          file_total_bytes = chunk_size;
          data_found = true;
       } else {
-         fseek(f, (chunk_size + 1) & ~1, SEEK_CUR);
+         size_t padded_size = (chunk_size + 1u) & ~1u;
+         if (fseek(f, (long)padded_size, SEEK_CUR) != 0) break;
       }
    }
-   
+
    return fmt_found && data_found;
 }
 
 /* Local file reader thread */
 static void *file_reader_thread_func(void *arg) {
+   (void)arg;
    FILE *f = fopen(file_path, "rb");
    if (!f) {
+      if (log_cb) log_cb(RETRO_LOG_ERROR, "[Radio] Failed to open file: %s\n", file_path);
       core_status = STATUS_ERROR;
       return NULL;
    }
 
    if (playback_mode == PLAYBACK_FILE_WAV) {
       if (!parse_wav_header(f)) {
+         if (log_cb) log_cb(RETRO_LOG_ERROR, "[Radio] Invalid or unsupported WAV file: %s\n", file_path);
          fclose(f);
          core_status = STATUS_ERROR;
          return NULL;
       }
    } else {
-      fseek(f, 0, SEEK_END);
-      file_total_bytes = ftell(f);
+      if (fseek(f, 0, SEEK_END) != 0) {
+         fclose(f);
+         core_status = STATUS_ERROR;
+         return NULL;
+      }
+      long sz = ftell(f);
+      file_total_bytes = (sz > 0) ? (uint64_t)sz : 0;
       rewind(f);
    }
 
+   long data_start_offset = ftell(f);
+   if (data_start_offset < 0) data_start_offset = 0;
+
    core_status = STATUS_BUFFERING;
    uint8_t temp_buf[4096];
-   long data_start_offset = ftell(f);
 
    while (!cancel_thread) {
-      if (file_seek_requested) {
-         long target_offset = data_start_offset + file_seek_target_bytes;
-         if (target_offset > data_start_offset + (long)file_total_bytes) {
-            target_offset = data_start_offset + (long)file_total_bytes;
-         }
-         fseek(f, target_offset, SEEK_SET);
-         file_bytes_read = target_offset - data_start_offset;
-         file_seek_requested = false;
-      }
+      bool do_seek = false;
+      uint64_t seek_target = 0;
 
       pthread_mutex_lock(&rb.mutex);
+      if (file_seek_requested) {
+         do_seek = true;
+         seek_target = file_seek_target_bytes;
+         if (seek_target > file_total_bytes) seek_target = file_total_bytes;
+         file_bytes_read = seek_target;
+         file_seek_requested = false;
+         file_eof_reached = false;
+         ring_buffer_clear(&rb);
+      }
       size_t space = ring_buffer_write_space(&rb);
+      uint64_t cur_read = file_bytes_read;
       pthread_mutex_unlock(&rb.mutex);
 
-      if (space < 4096) {
-         usleep(8000);
+      if (do_seek) {
+         fseek(f, data_start_offset + (long)seek_target, SEEK_SET);
          continue;
       }
 
-      size_t to_read = 4096;
-      if (file_bytes_read + to_read > file_total_bytes) {
-         to_read = file_total_bytes - file_bytes_read;
+      if (cur_read >= file_total_bytes) {
+         file_eof_reached = true;
+         /* Wait in case user seeks backward before EOF finishes draining */
+         portable_sleep_ms(16);
+         continue;
       }
 
-      if (to_read == 0) {
-         break;
+      if (space < sizeof(temp_buf)) {
+         portable_sleep_ms(8);
+         continue;
+      }
+
+      size_t to_read = sizeof(temp_buf);
+      if (cur_read + to_read > file_total_bytes) {
+         to_read = (size_t)(file_total_bytes - cur_read);
       }
 
       size_t r = fread(temp_buf, 1, to_read, f);
       if (r == 0) {
-         break;
+         file_eof_reached = true;
+         portable_sleep_ms(16);
+         continue;
       }
 
-      file_bytes_read += r;
-
       pthread_mutex_lock(&rb.mutex);
-      ring_buffer_write(&rb, temp_buf, r);
+      if (!file_seek_requested) {
+         ring_buffer_write(&rb, temp_buf, r);
+         file_bytes_read += r;
+      }
       pthread_mutex_unlock(&rb.mutex);
    }
 
    fclose(f);
-
-   if (!cancel_thread) {
-      core_status = STATUS_EOF;
-   }
-
    return NULL;
 }
 
 static void start_file_thread(const char *path) {
    stop_current_thread();
    cancel_thread = false;
-   
-   strncpy(file_path, path, sizeof(file_path) - 1);
-   file_path[sizeof(file_path) - 1] = '\0';
-   
+
+   snprintf(file_path, sizeof(file_path), "%s", path);
+
    const char *base = strrchr(file_path, '/');
-   if (!base) base = strrchr(file_path, '\\');
+   const char *bslash = strrchr(file_path, '\\');
+   if (bslash && (!base || bslash > base)) base = bslash;
    if (base) base++; else base = file_path;
-   
-   strncpy(file_display_name, base, sizeof(file_display_name) - 1);
-   file_display_name[sizeof(file_display_name) - 1] = '\0';
+
+   snprintf(file_display_name, sizeof(file_display_name), "%s", base);
 
    const char *ext = strrchr(file_path, '.');
    if (ext && strcasecmp(ext, ".wav") == 0) {
@@ -890,11 +1104,15 @@ static void start_file_thread(const char *path) {
    } else {
       playback_mode = PLAYBACK_FILE_MP3;
    }
-   
+
+   pthread_mutex_lock(&rb.mutex);
    file_bytes_read = 0;
    file_total_bytes = 0;
    file_seek_requested = false;
    file_seek_target_bytes = 0;
+   pthread_mutex_unlock(&rb.mutex);
+
+   file_eof_reached = false;
    mp3_bitrate_bps = 128000;
    mp3_sample_rate = 44100;
    pcm_samples_played = 0;
@@ -912,22 +1130,20 @@ static void start_file_thread(const char *path) {
 static void stop_current_thread(void) {
    if (thread_active) {
       cancel_thread = true;
-      if (sockfd >= 0) {
-#ifdef _WIN32
-         shutdown(sockfd, SD_BOTH);
-#else
-         shutdown(sockfd, SHUT_RDWR);
-#endif
-         close(sockfd);
-         sockfd = -1;
+      pthread_mutex_lock(&sock_mutex);
+      if (active_sock != RADIO_INVALID_SOCKET) {
+         radio_shutdown_socket(active_sock);
       }
+      pthread_mutex_unlock(&sock_mutex);
       pthread_join(conn_thread, NULL);
       thread_active = false;
    }
    mad_reset_decoder();
    pthread_mutex_lock(&rb.mutex);
    ring_buffer_clear(&rb);
+   file_seek_requested = false;
    pthread_mutex_unlock(&rb.mutex);
+   file_eof_reached = false;
    playback_mode = PLAYBACK_RADIO;
    pcm_samples_played = 0;
    core_status = STATUS_IDLE;
@@ -937,8 +1153,7 @@ static void start_connection_thread(const char *url) {
    stop_current_thread();
 
    cancel_thread = false;
-   strncpy(target_url, url, sizeof(target_url) - 1);
-   target_url[sizeof(target_url) - 1] = '\0';
+   snprintf(target_url, sizeof(target_url), "%s", url);
 
    core_status = STATUS_CONNECTING;
 
@@ -951,8 +1166,12 @@ static void start_connection_thread(const char *url) {
 
 static void play_current_station(void) {
    if (num_stations <= 0) return;
+   if (current_station_idx < 0 || current_station_idx >= num_stations) {
+      current_station_idx = 0;
+   }
    const char *url = stations[current_station_idx].url;
-   if (strncmp(url, "http://", 7) == 0 || strncmp(url, "https://", 8) == 0) {
+   if (!url || url[0] == '\0') return;
+   if (strncasecmp(url, "http://", 7) == 0 || strncasecmp(url, "https://", 8) == 0) {
       start_connection_thread(url);
    } else {
       start_file_thread(url);
@@ -974,7 +1193,8 @@ static void change_station(int dir) {
    }
 }
 
-static void check_variables(void) {
+static void check_variables(bool initial) {
+   if (!environ_cb) return;
    struct retro_variable var = {0};
 
    var.key = "radio_station";
@@ -986,7 +1206,9 @@ static void check_variables(void) {
             if (last_option_station_idx != target_idx) {
                last_option_station_idx = target_idx;
                current_station_idx = target_idx;
-               play_current_station();
+               if (!initial) {
+                  play_current_station();
+               }
             }
          }
       }
@@ -1015,6 +1237,8 @@ static void check_variables(void) {
    var.key = "radio_volume";
    if (environ_cb(RETRO_ENVIRONMENT_GET_VARIABLE, &var) && var.value) {
       int vol_pct = atoi(var.value);
+      if (vol_pct < 0) vol_pct = 0;
+      else if (vol_pct > 100) vol_pct = 100;
       float vol = (float)vol_pct / 100.0f;
       if (last_option_volume != vol) {
          last_option_volume = vol;
@@ -1022,7 +1246,6 @@ static void check_variables(void) {
       }
    }
 
-   static int last_option_ui_autohide = -1;
    var.key = "radio_ui_autohide";
    if (environ_cb(RETRO_ENVIRONMENT_GET_VARIABLE, &var) && var.value) {
       int limit = 0;
@@ -1040,12 +1263,12 @@ static void check_variables(void) {
          limit = 18000;
          option_idx = 4;
       } else {
-         limit = 0; 
+         limit = 0;
          option_idx = 0;
       }
       if (last_option_ui_autohide != option_idx) {
          last_option_ui_autohide = option_idx;
-         autohide_limit_frames = limit;
+         autohide_limit_frames = (uint32_t)limit;
          idle_frames = 0;
       }
    }
@@ -1220,24 +1443,28 @@ static void draw_line(uint32_t *fb, int fb_w, int fb_h, int x0, int y0, int x1, 
 static void decode_audio_into_queue(void) {
    if (playback_mode == PLAYBACK_FILE_WAV) {
       if (wav_channels == 0 || wav_sample_rate == 0) return;
-      size_t bytes_per_sample = (wav_bits + 7) / 8;
-      size_t bytes_per_src_frame = wav_channels * bytes_per_sample;
+      size_t bytes_per_sample = (size_t)((wav_bits + 7) / 8);
+      size_t bytes_per_src_frame = (size_t)wav_channels * bytes_per_sample;
       if (bytes_per_src_frame == 0) return;
 
-      while (pcm_fifo_space(&pcm_queue) >= 1024) {
+      uint8_t raw[4096];
+      size_t max_frames = sizeof(raw) / bytes_per_src_frame;
+      if (max_frames > 512) max_frames = 512;
+      if (max_frames == 0) return;
+
+      while (pcm_fifo_space(&pcm_queue) >= max_frames) {
          pthread_mutex_lock(&rb.mutex);
          size_t avail = ring_buffer_read_avail(&rb);
          size_t frames_avail = avail / bytes_per_src_frame;
          size_t frames_to_read = pcm_fifo_space(&pcm_queue);
          if (frames_to_read > frames_avail) frames_to_read = frames_avail;
-         if (frames_to_read > 512) frames_to_read = 512;
+         if (frames_to_read > max_frames) frames_to_read = max_frames;
 
          if (frames_to_read == 0) {
             pthread_mutex_unlock(&rb.mutex);
             break;
          }
 
-         uint8_t raw[512 * 8];
          ring_buffer_read(&rb, raw, frames_to_read * bytes_per_src_frame);
          pthread_mutex_unlock(&rb.mutex);
 
@@ -1247,29 +1474,42 @@ static void decode_audio_into_queue(void) {
             const uint8_t *p = raw + i * bytes_per_src_frame;
 
             if (wav_audio_format == 3 && wav_bits == 32) {
-               float *fp = (float *)p;
-               float fl = fp[0];
-               float fr = (wav_channels > 1) ? fp[1] : fl;
+               float fl = 0.0f, fr = 0.0f;
+               memcpy(&fl, p, sizeof(float));
+               if (wav_channels > 1)
+                  memcpy(&fr, p + 4, sizeof(float));
+               else
+                  fr = fl;
                if (fl > 1.0f) fl = 1.0f; else if (fl < -1.0f) fl = -1.0f;
                if (fr > 1.0f) fr = 1.0f; else if (fr < -1.0f) fr = -1.0f;
                l = (int16_t)(fl * 32767.0f);
                r = (int16_t)(fr * 32767.0f);
+            } else if (wav_audio_format == 1 && wav_bits == 32) {
+               int32_t vl = (int32_t)((uint32_t)p[0] | ((uint32_t)p[1] << 8) |
+                                      ((uint32_t)p[2] << 16) | ((uint32_t)p[3] << 24));
+               l = (int16_t)(vl >> 16);
+               if (wav_channels > 1) {
+                  int32_t vr = (int32_t)((uint32_t)p[4] | ((uint32_t)p[5] << 8) |
+                                         ((uint32_t)p[6] << 16) | ((uint32_t)p[7] << 24));
+                  r = (int16_t)(vr >> 16);
+               } else {
+                  r = l;
+               }
             } else if (wav_bits == 16) {
-               const int16_t *ip = (const int16_t *)p;
-               l = ip[0];
-               r = (wav_channels > 1) ? ip[1] : l;
+               l = (int16_t)((uint16_t)p[0] | ((uint16_t)p[1] << 8));
+               r = (wav_channels > 1) ? (int16_t)((uint16_t)p[2] | ((uint16_t)p[3] << 8)) : l;
             } else if (wav_bits == 24) {
-               int32_t val_l = ((int32_t)(p[0] | (p[1] << 8) | (p[2] << 16))) << 8;
+               int32_t val_l = (int32_t)(((uint32_t)p[0] | ((uint32_t)p[1] << 8) | ((uint32_t)p[2] << 16)) << 8);
                l = (int16_t)(val_l >> 16);
                if (wav_channels > 1) {
-                  int32_t val_r = ((int32_t)(p[3] | (p[4] << 8) | (p[5] << 16))) << 8;
+                  int32_t val_r = (int32_t)(((uint32_t)p[3] | ((uint32_t)p[4] << 8) | ((uint32_t)p[5] << 16)) << 8);
                   r = (int16_t)(val_r >> 16);
                } else {
                   r = l;
                }
             } else if (wav_bits == 8) {
-               l = (int16_t)((p[0] - 128) * 256);
-               r = (wav_channels > 1) ? (int16_t)((p[1] - 128) * 256) : l;
+               l = (int16_t)(((int)p[0] - 128) * 256);
+               r = (wav_channels > 1) ? (int16_t)(((int)p[1] - 128) * 256) : l;
             }
             decoded[i * 2] = l;
             decoded[i * 2 + 1] = r;
@@ -1282,35 +1522,46 @@ static void decode_audio_into_queue(void) {
          mad_frame_init(&mad_frame_state);
          mad_synth_init(&mad_synth_state);
          mad_initialized = true;
+         mad_buf_len = 0;
       }
 
       size_t unconsumed = 0;
-      if (mad_stream_state.next_frame != NULL &&
-          mad_stream_state.bufend > mad_stream_state.next_frame) {
-         unconsumed = (size_t)(mad_stream_state.bufend - mad_stream_state.next_frame);
-         if (unconsumed > 0 && unconsumed <= MAD_INPUT_BUF_SIZE)
-            memmove(mad_input_buf, mad_stream_state.next_frame, unconsumed);
-         else
-            unconsumed = 0;
+      if (mad_stream_state.next_frame != NULL) {
+         const uint8_t *data_end = mad_input_buf + mad_buf_len;
+         if (mad_stream_state.next_frame >= mad_input_buf &&
+             mad_stream_state.next_frame < data_end) {
+            unconsumed = (size_t)(data_end - mad_stream_state.next_frame);
+            if (unconsumed > 0 && unconsumed <= MAD_INPUT_BUF_SIZE)
+               memmove(mad_input_buf, mad_stream_state.next_frame, unconsumed);
+            else
+               unconsumed = 0;
+         }
       }
 
       size_t space = MAD_INPUT_BUF_SIZE - unconsumed;
+      size_t rb_avail = 0;
       if (space > 0) {
          pthread_mutex_lock(&rb.mutex);
-         size_t rb_avail = ring_buffer_read_avail(&rb);
+         rb_avail = ring_buffer_read_avail(&rb);
          size_t to_read = rb_avail < space ? rb_avail : space;
          if (to_read > 0)
             ring_buffer_read(&rb, mad_input_buf + unconsumed, to_read);
          pthread_mutex_unlock(&rb.mutex);
          unconsumed += to_read;
       }
+      mad_buf_len = unconsumed;
 
       if (unconsumed > 0) {
-         memset(mad_input_buf + unconsumed, 0, MAD_BUFFER_GUARD);
-         mad_stream_buffer(&mad_stream_state, mad_input_buf, unconsumed + MAD_BUFFER_GUARD);
+         bool pad_eof = (playback_mode == PLAYBACK_FILE_MP3) && file_eof_reached && (rb_avail <= space);
+         if (pad_eof) {
+            memset(mad_input_buf + unconsumed, 0, MAD_BUFFER_GUARD);
+            mad_stream_buffer(&mad_stream_state, mad_input_buf, unconsumed + MAD_BUFFER_GUARD);
+         } else {
+            mad_stream_buffer(&mad_stream_state, mad_input_buf, unconsumed);
+         }
       }
 
-      while (pcm_fifo_space(&pcm_queue) >= 1152) {
+      while (pcm_fifo_space(&pcm_queue) >= 1152 && unconsumed > 0) {
          if (mad_frame_decode(&mad_frame_state, &mad_stream_state) == -1) {
             if (MAD_RECOVERABLE(mad_stream_state.error))
                continue;
@@ -1446,8 +1697,7 @@ static void render_visualizer_pharmacy_grid(uint32_t *fb, int width, int height)
    int step = led_size + led_gap;
    
    float treble = vis_bars[40] + vis_bars[41] + vis_bars[42] + vis_bars[43];
-   static float border_phase = 0.0f;
-   border_phase = fmodf(border_phase + 0.015f + treble * 0.003f, 1.0f);
+   pharmacy_border_phase = fmodf(pharmacy_border_phase + 0.015f + treble * 0.003f, 1.0f);
    
    for (int dy = -10; dy <= 10; dy++) {
       for (int dx = -10; dx <= 10; dx++) {
@@ -1466,7 +1716,7 @@ static void render_visualizer_pharmacy_grid(uint32_t *fb, int width, int height)
             uint32_t led_color = 0;
             if (on_border) {
                float phase = pharmacy_phase_lut[dy + 10][dx + 10];
-               float diff = fabsf(phase - border_phase);
+               float diff = fabsf(phase - pharmacy_border_phase);
                if (diff > 0.5f) diff = 1.0f - diff;
                
                float chase_factor = 0.0f;
@@ -1590,6 +1840,8 @@ static void render_visualizer_vu_meters(uint32_t *fb, int width, int height) {
       int mx = (m == 0) ? x_l : x_r;
       const char *label = (m == 0) ? "CH-L (LEFT)" : "CH-R (RIGHT)";
       float meter_val = (m == 0) ? vu_meter_l : vu_meter_r;
+      if (meter_val < 0.0f) meter_val = 0.0f;
+      else if (meter_val > 1.0f) meter_val = 1.0f;
 
       draw_rect(fb, width, height, mx, y, meter_w, meter_h, 0x181c24);
       draw_line(fb, width, height, mx, y, mx + meter_w, y, 0x445566);
@@ -1674,22 +1926,22 @@ static void render_frame(uint32_t *fb, int width, int height) {
 
       if (playback_mode == PLAYBACK_RADIO) {
          draw_line(fb, width, height, 50, 95, width - 50, 95, theme->border);
-         for (float f = 88.0f; f <= 108.0f; f += 0.2f) {
+         for (int tick = 0; tick <= 100; tick++) {
+            float f = 88.0f + (float)tick * 0.2f;
             int x = 50 + (int)((f - 88.0f) * 27.0f);
             int tick_h = 5;
             uint32_t t_color = theme->text_secondary;
-            if (fmodf(f, 1.0f) < 0.01f || fmodf(f, 1.0f) > 0.99f) {
+            if (tick % 5 == 0) {
                tick_h = 10;
                t_color = theme->text_primary;
                char label[16];
-               snprintf(label, sizeof(label), "%.0f", f);
+               snprintf(label, sizeof(label), "%d", 88 + tick / 5);
                draw_string(fb, width, height, label, x - 4, 105, theme->text_secondary);
             }
             draw_line(fb, width, height, x, 95 - tick_h, x, 95, t_color);
          }
 
          float target_freq = (num_stations > 0) ? stations[current_station_idx].frequency : 98.0f;
-         static float current_freq_pos = 98.0f;
          current_freq_pos += (target_freq - current_freq_pos) * 0.08f;
 
          int needle_x = 50 + (int)((current_freq_pos - 88.0f) * 27.0f);
@@ -1699,12 +1951,18 @@ static void render_frame(uint32_t *fb, int width, int height) {
          draw_rect(fb, width, height, needle_x - 2, 99, 5, 2, 0xFF5555);
 
          char title_str[64];
-         snprintf(title_str, sizeof(title_str), "RADIO PRESET %d/%d", current_station_idx + 1, num_stations);
+         snprintf(title_str, sizeof(title_str), "RADIO PRESET %d/%d",
+                  num_stations > 0 ? current_station_idx + 1 : 0, num_stations);
          draw_string_with_shadow(fb, width, height, title_str, 40, 35, theme->text_secondary, 0x000000);
 
-         const char *name_str = (num_stations > 0 && stations[current_station_idx].name) ? 
+         const char *raw_name = (num_stations > 0 && stations[current_station_idx].name) ?
                                 stations[current_station_idx].name : "No Station";
-         draw_string_with_shadow(fb, width, height, name_str, 40, 50, theme->text_primary, 0x000000);
+         char name_display[64];
+         snprintf(name_display, sizeof(name_display), "%s", raw_name);
+         if (strlen(name_display) > 54) {
+            name_display[51] = '.'; name_display[52] = '.'; name_display[53] = '.'; name_display[54] = '\0';
+         }
+         draw_string_with_shadow(fb, width, height, name_display, 40, 50, theme->text_primary, 0x000000);
 
          char freq_str[32];
          snprintf(freq_str, sizeof(freq_str), "%.1f FM MHz", target_freq);
@@ -1754,7 +2012,12 @@ static void render_frame(uint32_t *fb, int width, int height) {
 
          draw_string(fb, width, height, time_str, bar_x, bar_y + 12, theme->text_secondary);
          draw_string_with_shadow(fb, width, height, "LOCAL FILE PLAYBACK", 40, 35, theme->text_secondary, 0x000000);
-         draw_string_with_shadow(fb, width, height, file_display_name, 40, 50, theme->text_primary, 0x000000);
+         char file_name_display[64];
+         snprintf(file_name_display, sizeof(file_name_display), "%s", file_display_name);
+         if (strlen(file_name_display) > 50) {
+            file_name_display[47] = '.'; file_name_display[48] = '.'; file_name_display[49] = '.'; file_name_display[50] = '\0';
+         }
+         draw_string_with_shadow(fb, width, height, file_name_display, 40, 50, theme->text_primary, 0x000000);
          draw_string_with_shadow(fb, width, height, format_str, width - 180, 35, theme->dial_accent, 0x000000);
 
          char url_display[80];
@@ -1879,20 +2142,79 @@ static void render_frame(uint32_t *fb, int width, int height) {
    }
 }
 
+static void free_stations(void) {
+   if (stations_is_dynamic) {
+      for (int i = 0; i < num_stations; i++) {
+         free((void *)stations[i].name);
+         free((void *)stations[i].url);
+         stations[i].name = NULL;
+         stations[i].url = NULL;
+      }
+      stations_is_dynamic = false;
+   }
+   num_stations = 0;
+}
+
+static void seek_local_file(int direction) {
+   if (file_total_bytes == 0) return;
+
+   uint64_t seek_amt = file_total_bytes / 20;
+   if (seek_amt == 0) seek_amt = 1;
+   size_t align = (playback_mode == PLAYBACK_FILE_WAV) ? wav_block_align : 1;
+   if (align == 0) align = 4;
+
+   pthread_mutex_lock(&rb.mutex);
+   uint64_t actual_pos = file_bytes_read;
+   uint64_t target;
+   if (direction < 0) {
+      target = (actual_pos > seek_amt) ? (actual_pos - seek_amt) : 0;
+   } else {
+      target = actual_pos + seek_amt;
+      if (target > file_total_bytes) target = file_total_bytes;
+   }
+   target = (target / align) * align;
+   file_seek_target_bytes = target;
+   file_seek_requested = true;
+   file_eof_reached = false;
+   ring_buffer_clear(&rb);
+   pthread_mutex_unlock(&rb.mutex);
+
+   mad_reset_decoder();
+
+   if (playback_mode == PLAYBACK_FILE_WAV && wav_channels > 0 && wav_bits > 0) {
+      uint32_t frame_bytes = (uint32_t)wav_channels * (uint32_t)((wav_bits + 7) / 8);
+      if (frame_bytes > 0) pcm_samples_played = target / frame_bytes;
+   } else if (mp3_bitrate_bps > 0 && mp3_sample_rate > 0) {
+      pcm_samples_played = (target * 8 / mp3_bitrate_bps) * mp3_sample_rate;
+   }
+}
+
 void retro_init(void) {
 #ifdef _WIN32
    /* Winsock hands out no sockets at all before this */
    WSADATA wsa_data;
    WSAStartup(MAKEWORD(2, 2), &wsa_data);
 #endif
-   frame_buf = (uint32_t *)calloc(frame_buf_width * frame_buf_height, sizeof(uint32_t));
+   frame_buf = (uint32_t *)calloc((size_t)(frame_buf_width * frame_buf_height), sizeof(uint32_t));
    ring_buffer_init(&rb, 524288);
    pcm_fifo_init(&pcm_queue, PCM_QUEUE_SIZE);
+   pthread_mutex_init(&sock_mutex, NULL);
+   sock_mutex_initialized = true;
+   active_sock = RADIO_INVALID_SOCKET;
 
    memset(vis_history, 0, sizeof(vis_history));
    memset(vis_bars, 0, sizeof(vis_bars));
    memset(vis_peaks, 0, sizeof(vis_peaks));
    memset(vis_peak_hold, 0, sizeof(vis_peak_hold));
+   memset(last_input_state, 0, sizeof(last_input_state));
+
+   current_freq_pos = 98.0f;
+   pharmacy_border_phase = 0.0f;
+   cross_anim_pos = 0.0f;
+   vu_meter_l = 0.0f;
+   vu_meter_r = 0.0f;
+   idle_frames = 0;
+   ui_hidden = false;
 
    for (int i = 0; i < VIS_SIZE; i++) {
       fft_window[i] = 0.5f * (1.0f - cosf(2.0f * (float)M_PI * (float)i / (float)(VIS_SIZE - 1)));
@@ -1935,20 +2257,16 @@ void retro_init(void) {
 
 void retro_deinit(void) {
    stop_current_thread();
+   if (sock_mutex_initialized) {
+      pthread_mutex_destroy(&sock_mutex);
+      sock_mutex_initialized = false;
+   }
 #ifdef _WIN32
    WSACleanup();
 #endif
    ring_buffer_free(&rb);
    pcm_fifo_free(&pcm_queue);
-
-   if (stations_is_dynamic) {
-      for (int i = 0; i < num_stations; i++) {
-         free((void*)stations[i].name);
-         free((void*)stations[i].url);
-      }
-      stations_is_dynamic = false;
-   }
-   num_stations = 0;
+   free_stations();
 
    if (frame_buf) {
       free(frame_buf);
@@ -1960,7 +2278,10 @@ unsigned retro_api_version(void) {
    return RETRO_API_VERSION;
 }
 
-void retro_set_controller_port_device(unsigned port, unsigned device) {}
+void retro_set_controller_port_device(unsigned port, unsigned device) {
+   (void)port;
+   (void)device;
+}
 
 void retro_get_system_info(struct retro_system_info *info) {
    memset(info, 0, sizeof(*info));
@@ -1983,8 +2304,30 @@ void retro_get_system_av_info(struct retro_system_av_info *info) {
 
 void retro_set_environment(retro_environment_t cb) {
    environ_cb = cb;
-   enum retro_pixel_format fmt = RETRO_PIXEL_FORMAT_XRGB8888;
-   environ_cb(RETRO_ENVIRONMENT_SET_PIXEL_FORMAT, &fmt);
+
+   bool no_game = true;
+   environ_cb(RETRO_ENVIRONMENT_SET_SUPPORT_NO_GAME, &no_game);
+
+   struct retro_log_callback logging;
+   if (environ_cb(RETRO_ENVIRONMENT_GET_LOG_INTERFACE, &logging))
+      log_cb = logging.log;
+   else
+      log_cb = NULL;
+
+   static const struct retro_input_descriptor desc[] = {
+      { 0, RETRO_DEVICE_JOYPAD, 0, RETRO_DEVICE_ID_JOYPAD_UP,     "Previous Preset / Track" },
+      { 0, RETRO_DEVICE_JOYPAD, 0, RETRO_DEVICE_ID_JOYPAD_DOWN,   "Next Preset / Track" },
+      { 0, RETRO_DEVICE_JOYPAD, 0, RETRO_DEVICE_ID_JOYPAD_LEFT,   "Volume Down / Seek Back" },
+      { 0, RETRO_DEVICE_JOYPAD, 0, RETRO_DEVICE_ID_JOYPAD_RIGHT,  "Volume Up / Seek Forward" },
+      { 0, RETRO_DEVICE_JOYPAD, 0, RETRO_DEVICE_ID_JOYPAD_A,      "Play / Reconnect" },
+      { 0, RETRO_DEVICE_JOYPAD, 0, RETRO_DEVICE_ID_JOYPAD_B,      "Pause / Stop" },
+      { 0, RETRO_DEVICE_JOYPAD, 0, RETRO_DEVICE_ID_JOYPAD_X,      "Toggle UI" },
+      { 0, RETRO_DEVICE_JOYPAD, 0, RETRO_DEVICE_ID_JOYPAD_SELECT, "Cycle Visualizer" },
+      { 0, RETRO_DEVICE_JOYPAD, 0, RETRO_DEVICE_ID_JOYPAD_L,      "Volume Down" },
+      { 0, RETRO_DEVICE_JOYPAD, 0, RETRO_DEVICE_ID_JOYPAD_R,      "Volume Up" },
+      { 0, 0, 0, 0, NULL }
+   };
+   environ_cb(RETRO_ENVIRONMENT_SET_INPUT_DESCRIPTORS, (void *)desc);
 
    static const struct retro_variable vars[] = {
       { "radio_station", "Active Preset; Preset 1|Preset 2|Preset 3|Preset 4|Preset 5|Preset 6|Preset 7|Preset 8|Preset 9|Preset 10|Preset 11|Preset 12|Preset 13|Preset 14|Preset 15|Preset 16|Preset 17|Preset 18|Preset 19|Preset 20|Preset 21|Preset 22|Preset 23|Preset 24|Preset 25|Preset 26|Preset 27|Preset 28|Preset 29|Preset 30|Preset 31|Preset 32|Preset 33|Preset 34|Preset 35|Preset 36|Preset 37|Preset 38|Preset 39|Preset 40|Preset 41|Preset 42|Preset 43|Preset 44|Preset 45|Preset 46|Preset 47|Preset 48|Preset 49|Preset 50|Preset 51|Preset 52|Preset 53|Preset 54|Preset 55|Preset 56|Preset 57|Preset 58|Preset 59|Preset 60|Preset 61|Preset 62|Preset 63|Preset 64|Preset 65|Preset 66|Preset 67|Preset 68|Preset 69|Preset 70|Preset 71|Preset 72|Preset 73|Preset 74|Preset 75|Preset 76|Preset 77|Preset 78|Preset 79|Preset 80|Preset 81|Preset 82|Preset 83|Preset 84|Preset 85|Preset 86|Preset 87|Preset 88|Preset 89|Preset 90|Preset 91|Preset 92|Preset 93|Preset 94|Preset 95|Preset 96|Preset 97|Preset 98|Preset 99|Preset 100" },
@@ -1995,14 +2338,16 @@ void retro_set_environment(retro_environment_t cb) {
       { "radio_vis_palette", "Visualizer Palette; Neon Cyan-Pink|Acid Green|Fire & Brimstone|Rainbow Rave|Deep Space Purple" },
       { NULL, NULL }
    };
-   environ_cb(RETRO_ENVIRONMENT_SET_VARIABLES, (void*)vars);
+   environ_cb(RETRO_ENVIRONMENT_SET_VARIABLES, (void *)vars);
 }
 
 void retro_set_video_refresh(retro_video_refresh_t cb) {
    video_cb = cb;
 }
 
-void retro_set_audio_sample(retro_audio_sample_t cb) {}
+void retro_set_audio_sample(retro_audio_sample_t cb) {
+   (void)cb;
+}
 
 void retro_set_audio_sample_batch(retro_audio_sample_batch_t cb) {
    audio_batch_cb = cb;
@@ -2016,19 +2361,24 @@ void retro_set_input_state(retro_input_state_t cb) {
    input_state_cb = cb;
 }
 
-void retro_reset(void) {}
+void retro_reset(void) {
+   play_current_station();
+}
 
 void retro_run(void) {
-   bool updated = false;
-   if (environ_cb(RETRO_ENVIRONMENT_GET_VARIABLE_UPDATE, &updated) && updated) {
-      check_variables();
-   }
-
-   static int var_check_counter = 0;
-   var_check_counter++;
-   if (var_check_counter >= 30) {
-      var_check_counter = 0;
-      check_variables();
+   if (environ_cb) {
+      bool updated = false;
+      if (environ_cb(RETRO_ENVIRONMENT_GET_VARIABLE_UPDATE, &updated)) {
+         if (updated) {
+            check_variables(false);
+         }
+      } else {
+         static int var_check_counter = 0;
+         if (++var_check_counter >= 30) {
+            var_check_counter = 0;
+            check_variables(false);
+         }
+      }
    }
 
    if (core_status == STATUS_EOF) {
@@ -2039,20 +2389,27 @@ void retro_run(void) {
       }
    }
 
-   input_poll_cb();
+   bool press_up = false, press_down = false, press_left = false, press_right = false;
+   bool press_l = false, press_r = false, press_select = false;
+   bool press_a = false, press_b = false, press_x = false;
 
-   bool press_up = input_state_cb(0, RETRO_DEVICE_JOYPAD, 0, RETRO_DEVICE_ID_JOYPAD_UP);
-   bool press_down = input_state_cb(0, RETRO_DEVICE_JOYPAD, 0, RETRO_DEVICE_ID_JOYPAD_DOWN);
-   bool press_left = input_state_cb(0, RETRO_DEVICE_JOYPAD, 0, RETRO_DEVICE_ID_JOYPAD_LEFT);
-   bool press_right = input_state_cb(0, RETRO_DEVICE_JOYPAD, 0, RETRO_DEVICE_ID_JOYPAD_RIGHT);
-   bool press_l = input_state_cb(0, RETRO_DEVICE_JOYPAD, 0, RETRO_DEVICE_ID_JOYPAD_L);
-   bool press_r = input_state_cb(0, RETRO_DEVICE_JOYPAD, 0, RETRO_DEVICE_ID_JOYPAD_R);
-   bool press_select = input_state_cb(0, RETRO_DEVICE_JOYPAD, 0, RETRO_DEVICE_ID_JOYPAD_SELECT);
-   bool press_a = input_state_cb(0, RETRO_DEVICE_JOYPAD, 0, RETRO_DEVICE_ID_JOYPAD_A);
-   bool press_b = input_state_cb(0, RETRO_DEVICE_JOYPAD, 0, RETRO_DEVICE_ID_JOYPAD_B);
-   bool press_x = input_state_cb(0, RETRO_DEVICE_JOYPAD, 0, RETRO_DEVICE_ID_JOYPAD_X);
+   if (input_poll_cb) {
+      input_poll_cb();
+   }
+   if (input_state_cb) {
+      press_up     = input_state_cb(0, RETRO_DEVICE_JOYPAD, 0, RETRO_DEVICE_ID_JOYPAD_UP) != 0;
+      press_down   = input_state_cb(0, RETRO_DEVICE_JOYPAD, 0, RETRO_DEVICE_ID_JOYPAD_DOWN) != 0;
+      press_left   = input_state_cb(0, RETRO_DEVICE_JOYPAD, 0, RETRO_DEVICE_ID_JOYPAD_LEFT) != 0;
+      press_right  = input_state_cb(0, RETRO_DEVICE_JOYPAD, 0, RETRO_DEVICE_ID_JOYPAD_RIGHT) != 0;
+      press_l      = input_state_cb(0, RETRO_DEVICE_JOYPAD, 0, RETRO_DEVICE_ID_JOYPAD_L) != 0;
+      press_r      = input_state_cb(0, RETRO_DEVICE_JOYPAD, 0, RETRO_DEVICE_ID_JOYPAD_R) != 0;
+      press_select = input_state_cb(0, RETRO_DEVICE_JOYPAD, 0, RETRO_DEVICE_ID_JOYPAD_SELECT) != 0;
+      press_a      = input_state_cb(0, RETRO_DEVICE_JOYPAD, 0, RETRO_DEVICE_ID_JOYPAD_A) != 0;
+      press_b      = input_state_cb(0, RETRO_DEVICE_JOYPAD, 0, RETRO_DEVICE_ID_JOYPAD_B) != 0;
+      press_x      = input_state_cb(0, RETRO_DEVICE_JOYPAD, 0, RETRO_DEVICE_ID_JOYPAD_X) != 0;
+   }
 
-   if (press_up || press_down || press_left || press_right || press_l || press_r || 
+   if (press_up || press_down || press_left || press_right || press_l || press_r ||
        press_select || press_a || press_b || press_x) {
       idle_frames = 0;
    } else {
@@ -2100,76 +2457,49 @@ void retro_run(void) {
          if (current_volume > 1.0f) current_volume = 1.0f;
       }
    } else if (file_total_bytes > 0) {
-      uint64_t seek_amt = file_total_bytes / 20;
-      size_t align = (playback_mode == PLAYBACK_FILE_WAV) ? wav_block_align : 1;
-      if (align == 0) align = 4;
-
       if (press_left && !last_input_state[RETRO_DEVICE_ID_JOYPAD_LEFT]) {
-         uint64_t actual_pos = file_bytes_read;
-         uint64_t target = (actual_pos > seek_amt) ? actual_pos - seek_amt : 0;
-         target = (target / align) * align;
-         file_seek_target_bytes = target;
-         file_seek_requested = true;
-         mad_reset_decoder();
-         pthread_mutex_lock(&rb.mutex);
-         ring_buffer_clear(&rb);
-         pthread_mutex_unlock(&rb.mutex);
-         
-         if (playback_mode == PLAYBACK_FILE_WAV && wav_channels > 0 && wav_bits > 0) {
-            pcm_samples_played = target / ((uint32_t)wav_channels * ((wav_bits + 7) / 8));
-         } else if (mp3_bitrate_bps > 0 && mp3_sample_rate > 0) {
-            pcm_samples_played = (target * 8 / mp3_bitrate_bps) * mp3_sample_rate;
-         }
+         seek_local_file(-1);
       }
       if (press_right && !last_input_state[RETRO_DEVICE_ID_JOYPAD_RIGHT]) {
-         uint64_t actual_pos = file_bytes_read;
-         uint64_t target = actual_pos + seek_amt;
-         if (target > file_total_bytes) target = file_total_bytes;
-         target = (target / align) * align;
-         file_seek_target_bytes = target;
-         file_seek_requested = true;
-         mad_reset_decoder();
-         pthread_mutex_lock(&rb.mutex);
-         ring_buffer_clear(&rb);
-         pthread_mutex_unlock(&rb.mutex);
-
-         if (playback_mode == PLAYBACK_FILE_WAV && wav_channels > 0 && wav_bits > 0) {
-            pcm_samples_played = target / ((uint32_t)wav_channels * ((wav_bits + 7) / 8));
-         } else if (mp3_bitrate_bps > 0 && mp3_sample_rate > 0) {
-            pcm_samples_played = (target * 8 / mp3_bitrate_bps) * mp3_sample_rate;
-         }
+         seek_local_file(1);
       }
    }
 
-   last_input_state[RETRO_DEVICE_ID_JOYPAD_UP] = press_up;
-   last_input_state[RETRO_DEVICE_ID_JOYPAD_DOWN] = press_down;
-   last_input_state[RETRO_DEVICE_ID_JOYPAD_LEFT] = press_left;
-   last_input_state[RETRO_DEVICE_ID_JOYPAD_RIGHT] = press_right;
-   last_input_state[RETRO_DEVICE_ID_JOYPAD_L] = press_l;
-   last_input_state[RETRO_DEVICE_ID_JOYPAD_R] = press_r;
+   last_input_state[RETRO_DEVICE_ID_JOYPAD_UP]     = press_up;
+   last_input_state[RETRO_DEVICE_ID_JOYPAD_DOWN]   = press_down;
+   last_input_state[RETRO_DEVICE_ID_JOYPAD_LEFT]   = press_left;
+   last_input_state[RETRO_DEVICE_ID_JOYPAD_RIGHT]  = press_right;
+   last_input_state[RETRO_DEVICE_ID_JOYPAD_L]      = press_l;
+   last_input_state[RETRO_DEVICE_ID_JOYPAD_R]      = press_r;
    last_input_state[RETRO_DEVICE_ID_JOYPAD_SELECT] = press_select;
-   last_input_state[RETRO_DEVICE_ID_JOYPAD_A] = press_a;
-   last_input_state[RETRO_DEVICE_ID_JOYPAD_B] = press_b;
-   last_input_state[RETRO_DEVICE_ID_JOYPAD_X] = press_x;
+   last_input_state[RETRO_DEVICE_ID_JOYPAD_A]      = press_a;
+   last_input_state[RETRO_DEVICE_ID_JOYPAD_B]      = press_b;
+   last_input_state[RETRO_DEVICE_ID_JOYPAD_X]      = press_x;
 
    pthread_mutex_lock(&rb.mutex);
    size_t avail = ring_buffer_read_avail(&rb);
    pthread_mutex_unlock(&rb.mutex);
 
    size_t mad_unconsumed = 0;
-   if (mad_initialized && mad_stream_state.next_frame != NULL &&
-       mad_stream_state.bufend > mad_stream_state.next_frame) {
-      mad_unconsumed = (size_t)(mad_stream_state.bufend - mad_stream_state.next_frame);
+   if (mad_initialized && mad_stream_state.next_frame != NULL) {
+      const uint8_t *data_end = mad_input_buf + mad_buf_len;
+      if (mad_stream_state.next_frame >= mad_input_buf &&
+          mad_stream_state.next_frame < data_end) {
+         mad_unconsumed = (size_t)(data_end - mad_stream_state.next_frame);
+      }
    }
    size_t pipeline_bytes = avail + mad_unconsumed + (pcm_fifo_avail(&pcm_queue) * 4);
+   bool is_local_eof = (playback_mode != PLAYBACK_RADIO) && file_eof_reached;
 
    if (core_status == STATUS_BUFFERING) {
       size_t start_threshold = (playback_mode == PLAYBACK_RADIO) ? 49152 : 4096;
-      if (avail >= start_threshold) {
+      if (avail >= start_threshold || (is_local_eof && pipeline_bytes > 0)) {
          core_status = STATUS_PLAYING;
+      } else if (is_local_eof && pipeline_bytes == 0) {
+         core_status = STATUS_EOF;
       }
    } else if (core_status == STATUS_PLAYING) {
-      if (pipeline_bytes < 2048) {
+      if (!is_local_eof && pipeline_bytes < 2048) {
          core_status = STATUS_BUFFERING;
       }
    }
@@ -2179,12 +2509,25 @@ void retro_run(void) {
    if (core_status == STATUS_PLAYING) {
       decode_audio_into_queue();
 
+      if (is_local_eof && pcm_fifo_avail(&pcm_queue) == 0) {
+         pthread_mutex_lock(&rb.mutex);
+         size_t rem = ring_buffer_read_avail(&rb);
+         pthread_mutex_unlock(&rb.mutex);
+         if (rem == 0) {
+            core_status = STATUS_EOF;
+         }
+      }
+   }
+
+   if (core_status == STATUS_PLAYING) {
       uint32_t src_rate = (playback_mode == PLAYBACK_FILE_WAV) ? wav_sample_rate : mp3_sample_rate;
       if (src_rate == 0) src_rate = OUTPUT_SAMPLE_RATE;
 
       resample_to_output(audio_out_buf, AUDIO_FRAMES_PER_TICK, src_rate);
 
-      audio_batch_cb(audio_out_buf, AUDIO_FRAMES_PER_TICK);
+      if (audio_batch_cb) {
+         audio_batch_cb(audio_out_buf, AUDIO_FRAMES_PER_TICK);
+      }
       if (playback_mode != PLAYBACK_RADIO)
          pcm_samples_played += (uint64_t)((double)AUDIO_FRAMES_PER_TICK * ((double)src_rate / (double)OUTPUT_SAMPLE_RATE));
 
@@ -2202,7 +2545,9 @@ void retro_run(void) {
       vu_meter_r = vu_meter_r * 0.80f + rms_r * 0.20f;
    } else {
       memset(audio_out_buf, 0, AUDIO_FRAMES_PER_TICK * 2 * sizeof(int16_t));
-      audio_batch_cb(audio_out_buf, AUDIO_FRAMES_PER_TICK);
+      if (audio_batch_cb) {
+         audio_batch_cb(audio_out_buf, AUDIO_FRAMES_PER_TICK);
+      }
 
       for (size_t i = 0; i < AUDIO_FRAMES_PER_TICK / 8; i++) {
          vis_history[vis_history_index] = 0.0f;
@@ -2212,13 +2557,22 @@ void retro_run(void) {
       vu_meter_r *= 0.85f;
    }
 
-   if (frame_buf) {
+   if (frame_buf && video_cb) {
       render_frame(frame_buf, frame_buf_width, frame_buf_height);
       video_cb(frame_buf, frame_buf_width, frame_buf_height, frame_buf_width * sizeof(uint32_t));
    }
 }
 
 static void parse_playlist_line(char *line, float *next_freq, char *pending_name) {
+   if (num_stations >= MAX_STATIONS) return;
+
+   /* Strip UTF-8 BOM if present */
+   if ((unsigned char)line[0] == 0xEF &&
+       (unsigned char)line[1] == 0xBB &&
+       (unsigned char)line[2] == 0xBF) {
+      memmove(line, line + 3, strlen(line + 3) + 1);
+   }
+
    size_t len = strlen(line);
    while (len > 0 && (line[len-1] == '\r' || line[len-1] == '\n' || line[len-1] == ' ' || line[len-1] == '\t')) {
       line[len-1] = '\0';
@@ -2233,29 +2587,33 @@ static void parse_playlist_line(char *line, float *next_freq, char *pending_name
    if (strncmp(ptr, "#EXTINF:", 8) == 0) {
       char *comma = strrchr(ptr, ',');
       if (comma) {
-         strncpy(pending_name, comma + 1, 255);
-         pending_name[255] = '\0';
+         snprintf(pending_name, 256, "%s", comma + 1);
       }
    } else if (ptr[0] != '#') {
+      bool is_http = (strncasecmp(ptr, "http://", 7) == 0 ||
+                      strncasecmp(ptr, "https://", 8) == 0);
       const char *ext = strrchr(ptr, '.');
-      bool is_local_file = (ptr[0] == '/') || (ptr[1] == ':') || 
-                           (ext && (strcasecmp(ext, ".mp3") == 0 || strcasecmp(ext, ".wav") == 0));
-      
+      bool is_local_file = !is_http &&
+                           ((ptr[0] == '/') || (ptr[1] == ':') ||
+                            (ext && (strcasecmp(ext, ".mp3") == 0 || strcasecmp(ext, ".wav") == 0)));
+
+      char *name_dup = NULL;
       if (pending_name[0] != '\0') {
-         stations[num_stations].name = strdup(pending_name);
+         name_dup = strdup(pending_name);
       } else if (is_local_file) {
          const char *base = strrchr(ptr, '/');
-         if (!base) base = strrchr(ptr, '\\');
+         const char *bslash = strrchr(ptr, '\\');
+         if (bslash && (!base || bslash > base)) base = bslash;
          if (base) base++; else base = ptr;
-         stations[num_stations].name = strdup(base);
+         name_dup = strdup(base);
       } else {
          char host[256];
          int port;
-         char path_url[256];
-         parse_url(ptr, host, &port, path_url);
-         char auto_name[256];
+         char path_url[512];
+         parse_url(ptr, host, sizeof(host), &port, path_url, sizeof(path_url));
+         char auto_name[280];
          snprintf(auto_name, sizeof(auto_name), "Station: %s", host);
-         stations[num_stations].name = strdup(auto_name);
+         name_dup = strdup(auto_name);
       }
 
       char url_buf[512];
@@ -2264,7 +2622,17 @@ static void parse_playlist_line(char *line, float *next_freq, char *pending_name
       } else {
          snprintf(url_buf, sizeof(url_buf), "%s", ptr);
       }
-      stations[num_stations].url = strdup(url_buf);
+      char *url_dup = strdup(url_buf);
+
+      if (!name_dup || !url_dup) {
+         free(name_dup);
+         free(url_dup);
+         pending_name[0] = '\0';
+         return;
+      }
+
+      stations[num_stations].name = name_dup;
+      stations[num_stations].url = url_dup;
       stations[num_stations].frequency = *next_freq;
 
       *next_freq += 1.2f;
@@ -2291,70 +2659,42 @@ static bool load_playlist_file(const char *path) {
 }
 
 static bool fetch_remote_playlist(const char *host, int port, const char *path) {
-   struct addrinfo hints, *res = NULL;
-   memset(&hints, 0, sizeof(hints));
-   hints.ai_family = AF_INET;
-   hints.ai_socktype = SOCK_STREAM;
-
-   char port_str[16];
-   snprintf(port_str, sizeof(port_str), "%d", port);
-
-   if (getaddrinfo(host, port_str, &hints, &res) != 0) {
+   radio_socket_t s = connect_with_timeout(host, port, 2500, false);
+   if (s == RADIO_INVALID_SOCKET) {
       return false;
    }
-
-   int s = socket(res->ai_family, res->ai_socktype, res->ai_protocol);
-   if (s < 0) {
-      freeaddrinfo(res);
-      return false;
-   }
-
-#ifdef _WIN32
-   DWORD timeout_ms = 3000;
-   setsockopt(s, SOL_SOCKET, SO_RCVTIMEO, (const char*)&timeout_ms, sizeof(timeout_ms));
-   setsockopt(s, SOL_SOCKET, SO_SNDTIMEO, (const char*)&timeout_ms, sizeof(timeout_ms));
-#else
-   struct timeval timeout;
-   timeout.tv_sec = 3;
-   timeout.tv_usec = 0;
-   setsockopt(s, SOL_SOCKET, SO_RCVTIMEO, (const void*)&timeout, sizeof(timeout));
-   setsockopt(s, SOL_SOCKET, SO_SNDTIMEO, (const void*)&timeout, sizeof(timeout));
-#endif
-
-   if (connect(s, res->ai_addr, res->ai_addrlen) < 0) {
-      close(s);
-      freeaddrinfo(res);
-      return false;
-   }
-   freeaddrinfo(res);
 
    char req[512];
-   snprintf(req, sizeof(req),
-            "GET %s HTTP/1.0\r\n"
-            "Host: %s\r\n"
-            "User-Agent: RetroArch-RadioCore/1.1\r\n"
-            "Accept: */*\r\n"
-            "Connection: close\r\n\r\n",
-            path, host);
-   send(s, req, strlen(req), 0);
+   int req_len = snprintf(req, sizeof(req),
+                          "GET %s HTTP/1.0\r\n"
+                          "Host: %s\r\n"
+                          "User-Agent: RetroArch-RadioCore/1.1\r\n"
+                          "Accept: */*\r\n"
+                          "Connection: close\r\n\r\n",
+                          path, host);
+   if (req_len <= 0 || (size_t)req_len >= sizeof(req) ||
+       !socket_send_all(s, req, (size_t)req_len)) {
+      radio_close_socket(s);
+      return false;
+   }
 
    char header_buf[4096];
    int header_len = 0;
    char c;
    bool found_end = false;
    while (header_len < (int)sizeof(header_buf) - 1) {
-      int r = recv(s, &c, 1, 0);
+      int r = (int)recv(s, &c, 1, 0);
       if (r <= 0) break;
       header_buf[header_len++] = c;
       header_buf[header_len] = '\0';
-      if (header_len >= 4 && strcmp(header_buf + header_len - 4, "\r\n\r\n") == 0) {
+      if (header_len >= 4 && memcmp(header_buf + header_len - 4, "\r\n\r\n", 4) == 0) {
          found_end = true;
          break;
       }
    }
 
    if (!found_end) {
-      close(s);
+      radio_close_socket(s);
       return false;
    }
 
@@ -2365,17 +2705,18 @@ static bool fetch_remote_playlist(const char *host, int port, const char *path) 
       }
    }
    if (status_code != 200) {
-      close(s);
+      radio_close_socket(s);
       return false;
    }
 
+   char recv_buf[4096];
    char line[512];
    int line_len = 0;
    char pending_name[256] = "";
    float next_freq = 88.1f;
 
    while (num_stations < MAX_STATIONS) {
-      int r = recv(s, &c, 1, 0);
+      int r = (int)recv(s, recv_buf, sizeof(recv_buf), 0);
       if (r <= 0) {
          if (line_len > 0) {
             line[line_len] = '\0';
@@ -2384,18 +2725,19 @@ static bool fetch_remote_playlist(const char *host, int port, const char *path) 
          break;
       }
 
-      if (c == '\n') {
-         line[line_len] = '\0';
-         parse_playlist_line(line, &next_freq, pending_name);
-         line_len = 0;
-      } else {
-         if (line_len < (int)sizeof(line) - 1) {
-            line[line_len++] = c;
+      for (int i = 0; i < r && num_stations < MAX_STATIONS; i++) {
+         char ch = recv_buf[i];
+         if (ch == '\n') {
+            line[line_len] = '\0';
+            parse_playlist_line(line, &next_freq, pending_name);
+            line_len = 0;
+         } else if (line_len < (int)sizeof(line) - 1) {
+            line[line_len++] = ch;
          }
       }
    }
 
-   close(s);
+   radio_close_socket(s);
    return num_stations > 0;
 }
 
@@ -2407,26 +2749,38 @@ static bool load_radio_browser_api(void) {
 }
 
 bool retro_load_game(const struct retro_game_info *game) {
-   if (stations_is_dynamic) {
-      for (int i = 0; i < num_stations; i++) {
-         free((void*)stations[i].name);
-         free((void*)stations[i].url);
+   if (environ_cb) {
+      enum retro_pixel_format fmt = RETRO_PIXEL_FORMAT_XRGB8888;
+      if (!environ_cb(RETRO_ENVIRONMENT_SET_PIXEL_FORMAT, &fmt)) {
+         if (log_cb) log_cb(RETRO_LOG_ERROR, "[Radio] XRGB8888 pixel format is not supported.\n");
+         return false;
       }
-      stations_is_dynamic = false;
    }
-   num_stations = 0;
+
+   stop_current_thread();
+   free_stations();
+   last_option_station_idx = -1;
+   current_freq_pos = 98.0f;
 
    if (game && game->path && game->path[0] != '\0') {
       const char *ext = strrchr(game->path, '.');
       if (ext && (strcasecmp(ext, ".mp3") == 0 || strcasecmp(ext, ".wav") == 0)) {
-         stations[0].url = strdup(game->path);
+         char *url_dup = strdup(game->path);
          const char *base = strrchr(game->path, '/');
-         if (!base) base = strrchr(game->path, '\\');
+         const char *bslash = strrchr(game->path, '\\');
+         if (bslash && (!base || bslash > base)) base = bslash;
          if (base) base++; else base = game->path;
-         stations[0].name = strdup(base);
-         stations[0].frequency = 88.1f;
-         num_stations = 1;
-         stations_is_dynamic = true;
+         char *name_dup = strdup(base);
+         if (url_dup && name_dup) {
+            stations[0].url = url_dup;
+            stations[0].name = name_dup;
+            stations[0].frequency = 88.1f;
+            num_stations = 1;
+            stations_is_dynamic = true;
+         } else {
+            free(url_dup);
+            free(name_dup);
+         }
       } else {
          if (load_playlist_file(game->path)) {
             stations_is_dynamic = true;
@@ -2434,7 +2788,7 @@ bool retro_load_game(const struct retro_game_info *game) {
       }
    }
 
-   if (num_stations == 0) {
+   if (num_stations == 0 && environ_cb) {
       char path[1024];
       const char *system_dir = NULL;
       if (environ_cb(RETRO_ENVIRONMENT_GET_SYSTEM_DIRECTORY, &system_dir) && system_dir) {
@@ -2443,7 +2797,7 @@ bool retro_load_game(const struct retro_game_info *game) {
             stations_is_dynamic = true;
          }
       }
-      
+
       if (num_stations == 0) {
          const char *save_dir = NULL;
          if (environ_cb(RETRO_ENVIRONMENT_GET_SAVE_DIRECTORY, &save_dir) && save_dir) {
@@ -2453,7 +2807,7 @@ bool retro_load_game(const struct retro_game_info *game) {
             }
          }
       }
-      
+
       if (num_stations == 0) {
          if (load_playlist_file("radio_stations.m3u")) {
             stations_is_dynamic = true;
@@ -2480,8 +2834,13 @@ bool retro_load_game(const struct retro_game_info *game) {
       stations_is_dynamic = false;
    }
 
+   if (log_cb) {
+      log_cb(RETRO_LOG_INFO, "[Radio] Loaded %d station(s) (%s)\n",
+             num_stations, (game && game->path && game->path[0]) ? game->path : "no content");
+   }
+
    current_station_idx = 0;
-   check_variables();
+   check_variables(true);
    play_current_station();
 
    return true;
@@ -2489,15 +2848,7 @@ bool retro_load_game(const struct retro_game_info *game) {
 
 void retro_unload_game(void) {
    stop_current_thread();
-
-   if (stations_is_dynamic) {
-      for (int i = 0; i < num_stations; i++) {
-         free((void*)stations[i].name);
-         free((void*)stations[i].url);
-      }
-      stations_is_dynamic = false;
-   }
-   num_stations = 0;
+   free_stations();
 }
 
 unsigned retro_get_region(void) {
@@ -2505,6 +2856,9 @@ unsigned retro_get_region(void) {
 }
 
 bool retro_load_game_special(unsigned type, const struct retro_game_info *info, size_t num) {
+   (void)type;
+   (void)info;
+   (void)num;
    return false;
 }
 
@@ -2513,21 +2867,31 @@ size_t retro_serialize_size(void) {
 }
 
 bool retro_serialize(void *data, size_t len) {
+   (void)data;
+   (void)len;
    return false;
 }
 
 bool retro_unserialize(const void *data, size_t len) {
+   (void)data;
+   (void)len;
    return false;
 }
 
 void *retro_get_memory_data(unsigned id) {
+   (void)id;
    return NULL;
 }
 
 size_t retro_get_memory_size(unsigned id) {
+   (void)id;
    return 0;
 }
 
 void retro_cheat_reset(void) {}
 
-void retro_cheat_set(unsigned idx, bool enabled, const char *code) {}
+void retro_cheat_set(unsigned idx, bool enabled, const char *code) {
+   (void)idx;
+   (void)enabled;
+   (void)code;
+}
